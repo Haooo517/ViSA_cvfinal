@@ -1,0 +1,11 @@
+datasets/*
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Weights, logs, backups
+*.pth
+logs/
+*.bak
+*.orig

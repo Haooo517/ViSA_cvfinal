@@ -24,7 +24,6 @@ from functools import partial
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from kiwisolver import strength
 
 from fastreid.layers import DropPath, trunc_normal_, to_2tuple
 from fastreid.utils.checkpoint import get_missing_parameters_message, get_unexpected_parameters_message
@@ -34,6 +33,12 @@ from operator import mul
 import copy
 
 logger = logging.getLogger(__name__)
+
+# F.scaled_dot_product_attention with the `scale` kwarg exists from torch 2.1
+_HAS_SDPA = hasattr(F, 'scaled_dot_product_attention') and \
+    tuple(int(v) for v in torch.__version__.split('+')[0].split('.')[:2]) >= (2, 1)
+
+
 def softmax_one(x, dim=-1):
     return (x.exp() + 1e-6) / (x.exp().sum(dim, keepdim=True) + 1)
 
@@ -73,6 +78,15 @@ class Attention(nn.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]  # make torchscript happy (cannot use tensor as tuple)
+
+        if _HAS_SDPA:
+            # fused (flash / memory-efficient) attention: same math, no [B,H,N,N] matrix materialised
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.attn_drop.p if self.training else 0., scale=self.scale)
+            x = x.transpose(1, 2).reshape(B, N, C)
+            x = self.proj(x)
+            x = self.proj_drop(x)
+            return x
 
         attn = (q @ k.transpose(-2, -1)) * self.scale
         attn = attn.softmax(dim=-1)
@@ -128,6 +142,10 @@ class CrossAttention(nn.Module):
 
         # Attention
         _, _, _, c_per_head = q.shape
+        if self.smax is None and _HAS_SDPA:
+            out = F.scaled_dot_product_attention(q, k, v)
+            out = self._recombine_heads(out)
+            return self.out_proj(out)
         attn = q @ k.permute(0, 1, 3, 2)  # B,N_heads,N_tokens,C_per_head
         # Scale
         attn = attn / math.sqrt(c_per_head)
@@ -246,7 +264,8 @@ class MoEBlock(nn.Module):
 
     def forward(self, inv_features):
         # PRM
-        query_feat = torch.repeat_interleave(self.prompt, inv_features.shape[0], dim=0)
+        # expand is a view (no copy); gradients to self.prompt are summed over the batch exactly as before
+        query_feat = self.prompt.expand(inv_features.shape[0], -1, -1)
         Re_Prompt = self.prm(query_feat, inv_features)
         return Re_Prompt
 
@@ -518,13 +537,10 @@ def graph_norm(A):
     # A = A + I    A: (bs, n, num_nodes, num_nodes)  [B, N_, P+1, P+1]
     # Degree
     d = A.sum(-1)  # (bs, n, num_nodes)
-    # D = D^-1/2
+    # D^-1/2 A D^-1/2 == d_i^-1/2 * A_ij * d_j^-1/2 (vectorised; the original used a python
+    # double loop of B*N torch.diag calls + per-sample bmm)
     d = torch.pow(d, -0.5)
-    D = A.detach().clone()
-    for batch_index, batch in enumerate(A):
-        for class_index, _ in enumerate(batch):
-            D[batch_index, class_index] = torch.diag(d[batch_index, class_index])
-    norm_A = torch.stack([D_i.bmm(A_i).bmm(D_i) for D_i, A_i in zip(D, A)]).detach()
+    norm_A = (d.unsqueeze(-1) * A * d.unsqueeze(-2)).detach()
 
     return norm_A
 
@@ -576,7 +592,7 @@ class GraphConvolution(nn.Module):
         x = feat  # [B, P, N+1, D]
         node_size = adj.size()[-1]
         adj = torch.clip(adj, min=0.0)  # [B, P, N+1, N+1]
-        I = torch.eye(node_size, device='cuda').unsqueeze(dim=0)
+        I = torch.eye(node_size, device=adj.device, dtype=adj.dtype).unsqueeze(dim=0)
         adj = adj + I  # [B, P, N+1, N+1]
         adj = graph_norm(adj)
         pre_sup = torch.matmul(x, self.gcn_weights)
@@ -584,6 +600,43 @@ class GraphConvolution(nn.Module):
         # output += self.gcn_bias.unsqueeze(1)
 
         return self.act(output[:, :, 0, :])
+
+    def forward_query(self, query, nbr):
+        """
+        Mathematically identical to
+            forward(cat([query.unsqueeze(2), nbr.unsqueeze(1).repeat(1, P, 1, 1)], 2),
+                    cal_edge_emb(<same tensor>))
+        but without materialising the P-times repeated neighbour tensor.
+
+        Only row 0 (the query node) of the normalised adjacency is used by forward(), and the
+        neighbour set is shared by all P queries of a sample, so:
+            A = clip(cos, 0) + I,  d = A.sum(-1)
+            out_p = tanh( A00/d0 * q_p W  +  sum_j A0j / sqrt(d0 * d_j) * n_j W )
+        with d_j = A_j0 + sum_k clip(cos(n_j, n_k), 0) + 1.
+        In the original code the node-feature tensor (feat_sp / feat_vp) is built inside
+        `torch.no_grad()`, so the GCN only trains W and does NOT back-propagate into the queries or
+        the patch tokens. query / nbr are detached here to keep exactly that behaviour.
+
+        query: [B, P, D]   nbr: [B, K, D]   ->   [B, P, D]
+        """
+        query = query.detach()
+        nbr = nbr.detach()
+        with torch.no_grad():
+            with torch.autocast(device_type=query.device.type, enabled=False):
+                qn = F.normalize(query.detach().float(), dim=-1)            # [B,P,D]
+                nn_ = F.normalize(nbr.detach().float(), dim=-1)             # [B,K,D]
+                s_qn = torch.bmm(qn, nn_.transpose(1, 2)).clamp_(min=0)     # [B,P,K]
+                a_qq = (qn * qn).sum(-1).clamp_(min=0) + 1                  # [B,P]
+                r_n = torch.bmm(nn_, nn_.transpose(1, 2)).clamp_(min=0).sum(-1) + 1  # [B,K]
+                d_q = a_qq + s_qn.sum(-1)                                   # [B,P]
+                d_n = s_qn + r_n.unsqueeze(1)                               # [B,P,K]
+                c_q = (a_qq / d_q).unsqueeze(-1)                            # [B,P,1]
+                c_n = s_qn * d_q.rsqrt().unsqueeze(-1) * d_n.rsqrt()        # [B,P,K]
+
+        q_w = torch.matmul(query, self.gcn_weights)                         # [B,P,D]
+        n_w = torch.matmul(nbr, self.gcn_weights)                           # [B,K,D]
+        output = c_q.to(q_w.dtype) * q_w + torch.matmul(c_n.to(n_w.dtype), n_w)
+        return self.act(output)
 
 
 class Vision_Transformer_ViSA(nn.Module):
@@ -661,18 +714,30 @@ class Vision_Transformer_ViSA(nn.Module):
         self.final_attn_token_to_image = OutAttenBlock(self.in_planes, num_heads)
 
     def _compute_expert_output(self, x, weights, indices, experts):
-        output = torch.zeros(x.shape[0], self.prompt_len, x.shape[-1], device=x.device, dtype=x.dtype)
+        """
+        Sort-based MoE dispatch. Equivalent to looping over (top_k x experts) with a boolean mask,
+        but each expert runs once on all samples routed to it (in any of the top-k slots), and there
+        is a single host<->device sync (counts.tolist()) instead of top_k*E `mask.any()` syncs.
+        """
+        B = x.shape[0]
+        output = torch.zeros(B, self.prompt_len, x.shape[-1], device=x.device, dtype=x.dtype)
 
-        for k in range(self.top_k):
-            expert_indices = indices[:, k]  # [B]
-            expert_weights = weights[:, k]  # [B]
+        flat_idx = indices.reshape(-1)                                  # [B*k]
+        flat_w = weights.reshape(-1)                                    # [B*k]
+        order = torch.argsort(flat_idx, stable=True)
+        sample_ids = order // self.top_k                                # sample of each routed slot
+        counts = torch.bincount(flat_idx, minlength=self.num_experts_per_type).tolist()
 
-            for expert_idx in range(self.num_experts_per_type):
-                mask = (expert_indices == expert_idx)  # [B]
-                if mask.any():
-                    selected_x = x[mask]  # [B_sel, 1, D]
-                    expert_out = experts[expert_idx](selected_x)  # [B_sel, m, D]
-                    output[mask] += expert_out * expert_weights[mask].view(-1, 1, 1)
+        start = 0
+        for expert_idx, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            sl = order[start:start + cnt]
+            sid = sample_ids[start:start + cnt]
+            start += cnt
+            expert_out = experts[expert_idx](x[sid])                    # [cnt, m, D]
+            contrib = expert_out * flat_w[sl].view(-1, 1, 1)
+            output = output.index_add(0, sid, contrib.to(output.dtype))
         return output
 
     def forward(self, x, camera_id, view_id):
@@ -714,25 +779,19 @@ class Vision_Transformer_ViSA(nn.Module):
         topk_share = sim_share.topk(k, dim=-1).indices  # [B, k]
         topk_view = sim_view.topk(k, dim=-1).indices  # [B, k]
 
+        # neighbours are shared by all prompt tokens of a sample -> keep them as [B, k, D]
+        # (the original repeated them to [B, prompt_len, k, D] and built a (k+1)x(k+1) graph per
+        # prompt, although only the query row of the graph is ever used; see forward_query)
         node_cluster_local_share = torch.gather(
             local_feat, 1, topk_share.unsqueeze(-1).expand(-1, -1, local_feat.size(-1))
-        ).unsqueeze(dim=1).repeat(1, share_output.shape[1], 1, 1)  # [B, N, k, D]
+        )  # [B, k, D]
         node_cluster_local_view = torch.gather(
             local_feat, 1, topk_view.unsqueeze(-1).expand(-1, -1, local_feat.size(-1))
-        ).unsqueeze(dim=1).repeat(1, share_output.shape[1], 1, 1)  # [B, N, k, D]
+        )  # [B, k, D]
 
-        with torch.no_grad():
-
-            input_tokens_share = share_output.unsqueeze(dim=-2)
-            feat_sp = torch.cat([input_tokens_share, node_cluster_local_share], dim=2)
-            edge_sp = cal_edge_emb(feat_sp).detach()
-
-            input_tokens_view = moe_output.unsqueeze(dim=-2)
-            feat_vp = torch.cat([input_tokens_view, node_cluster_local_view], dim=2)
-            edge_vp = cal_edge_emb(feat_vp).detach()
-
-        graph_o_share = self.norm_share(self.share_gcn(feat_sp, edge_sp)) + share_output
-        graph_o_view = self.norm_view(self.share_gcn(feat_vp, edge_vp)) + moe_output
+        # NOTE: the released code uses share_gcn for both branches (view_gcn is unused); kept as-is
+        graph_o_share = self.norm_share(self.share_gcn.forward_query(share_output, node_cluster_local_share)) + share_output
+        graph_o_view = self.norm_view(self.share_gcn.forward_query(moe_output, node_cluster_local_view)) + moe_output
 
         graph_o = torch.cat([self.out_token.unsqueeze(dim=0).repeat(B, 1, 1), graph_o_share, graph_o_view], dim=1)
 

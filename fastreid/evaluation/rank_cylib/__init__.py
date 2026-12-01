@@ -12,7 +12,9 @@ def compile_helper():
     import subprocess
 
     path = os.path.abspath(os.path.dirname(__file__))
-    ret = subprocess.run(["make", "-C", path])
+    import sys as _sys
+    # build with the interpreter that is running fastreid (not whatever `python3` is on PATH)
+    ret = subprocess.run(["make", "-C", path, "PYTHON=" + _sys.executable])
     if ret.returncode != 0:
         print("Making cython reid evaluation module failed, exiting.")
         import sys
