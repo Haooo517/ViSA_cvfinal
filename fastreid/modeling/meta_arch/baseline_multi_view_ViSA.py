@@ -86,6 +86,7 @@ class Baseline_multiview_ViSA(nn.Module):
                 {
                     # loss name
                     'loss_names': cfg.MODEL.LOSSES.NAME,
+                    'balance_weight': cfg.MODEL.LOSSES.BALANCE_WEIGHT,
 
                     # loss hyperparameters
                     'ce': {
@@ -158,7 +159,7 @@ class Baseline_multiview_ViSA(nn.Module):
             view_outputs = self.view_heads(view_feats, targets_view)
 
             losses = self.losses(outputs, outputs_global, local_outputs, view_outputs, targets, targets_view)
-            losses['load_balance_loss'] = 0.0001 * load_balance_loss_s
+            losses['load_balance_loss'] = self.loss_kwargs['balance_weight'] * load_balance_loss_s
             return losses
         else:
             outputs = self.heads(features)

@@ -76,6 +76,7 @@ _C.MODEL.BACKBONE.GRAPH_TOP_K = 64
 _C.MODEL.BACKBONE.USE_VIEW_GCN = False    # view branch uses its own view_gcn instead of share_gcn
 _C.MODEL.BACKBONE.GCN_GRAD = False        # let gradients flow from the GCN into queries / patch tokens
 _C.MODEL.BACKBONE.PER_QUERY_TOPK = False  # each expert query picks its own top-k patches (paper Eq. 8)
+_C.MODEL.BACKBONE.LEARN_EDGE = False      # method A: learnable (GAT-style) correction to the fixed cosine GCN edges
 
 
 # ---------------------------------------------------------------------------- #
@@ -107,6 +108,7 @@ _C.MODEL.HEADS.SCALE = 1
 # REID LOSSES options
 # ---------------------------------------------------------------------------- #
 _C.MODEL.LOSSES = CN()
+_C.MODEL.LOSSES.BALANCE_WEIGHT = 0.0001  # MoE load-balance loss weight; the ViSA paper reports lambda=0.001 as best
 _C.MODEL.LOSSES.NAME = ("CrossEntropyLoss",)
 
 # Cross Entropy Loss options
@@ -303,6 +305,10 @@ _C.SOLVER.WARMUP_METHOD = "linear"
 _C.SOLVER.FREEZE_ITERS = 0
 
 _C.SOLVER.CHECKPOINT_PERIOD = 20
+
+# Exponential moving average of weights, swapped in before the final eval/checkpoint
+_C.SOLVER.EMA = CN({"ENABLED": False})
+_C.SOLVER.EMA.DECAY = 0.9998
 
 # Number of images per batch across all machines.
 # This is global, so if we have 8 GPUs and IMS_PER_BATCH = 256, each GPU will
