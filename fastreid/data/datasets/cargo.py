@@ -259,3 +259,33 @@ class CARGO_VAL_AG(CARGO_AG):
         val = _cargo_val_pids(self.train_dir)
         keep = lambda v: [x for x in self.process_dir(self.train_dir, is_train=False, view=v) if x[1] in val]
         ImageDataset.__init__(self, [], keep('Aerial'), keep('Ground'), **kwargs)
+
+
+# The plain val gallery has only 250 identities (~2.5k images), so mAP saturates near 93 while the
+# test gallery has 2,500 identities (~50k images). The *_DIS variants add every CARGO_TRV training
+# image as a distractor, giving a test-sized gallery without touching the test set.
+def _cargo_trv_items(dataset, train_dir, view='all'):
+    val = _cargo_val_pids(train_dir)
+    if view == 'all':
+        items = dataset.process_dir(train_dir, is_train=False)
+    else:
+        items = dataset.process_dir(train_dir, is_train=False, view=view)
+    return [x for x in items if x[1] not in val]
+
+
+@DATASET_REGISTRY.register()
+class CARGO_VAL_DIS(CARGO_VAL):
+    """CARGO_VAL with all CARGO_TRV images added to the gallery as distractors."""
+
+    def __init__(self, root='datasets', **kwargs):
+        super().__init__(root=root, **kwargs)
+        self._gallery = self._gallery + _cargo_trv_items(self, self.train_dir)
+
+
+@DATASET_REGISTRY.register()
+class CARGO_VAL_AG_DIS(CARGO_VAL_AG):
+    """CARGO_VAL_AG with all ground-view CARGO_TRV images added to the gallery as distractors."""
+
+    def __init__(self, root='datasets', **kwargs):
+        super().__init__(root=root, **kwargs)
+        self._gallery = self._gallery + _cargo_trv_items(self, self.train_dir, view='Ground')

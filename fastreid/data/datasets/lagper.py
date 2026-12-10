@@ -420,3 +420,78 @@ class LAGPeR_G2AG(ImageDataset):
                     gallery.append((img_path, pid, camid, viewid))
 
         return query, gallery
+
+
+# ---- validation split: 10% of the train identities held out, so LAGPeR choices never touch the test lists ----
+def _lagper_val_pids(train_dir, frac=0.1, seed=0):
+    import random
+    pids = sorted({int(osp.basename(p).split('_')[0]) for p in glob.glob(osp.join(train_dir, '**/*.jpg'))} - {-1})
+    return set(random.Random(seed).sample(pids, int(len(pids) * frac)))
+
+
+def _lagper_dirs(dataset, root):
+    dataset.data_dir = osp.join(root, 'LAGPeR')
+    dataset.train_dir = osp.join(dataset.data_dir, 'bounding_box_train')
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_TRV(LAGPeR):
+    """LAGPeR train minus the held-out validation identities (use as DATASETS.NAMES)."""
+
+    def __init__(self, root='datasets', **kwargs):
+        _lagper_dirs(self, root)
+        val = {f"{self.dataset_name}_{p}" for p in _lagper_val_pids(self.train_dir)}
+        train = [x for x in self.process_dir(self.train_dir) if x[1] not in val]
+        ImageDataset.__init__(self, train, [], [], **kwargs)
+
+
+class _LAGPeRVal(LAGPeR):
+    """Held-out protocol. G->A+G takes one ground query per (id, camera) so the other ground images can stay in
+    the gallery; *_DIS adds the LAGPeR_TRV images of the gallery views as distractors (test-sized gallery)."""
+    query_view, gallery_views, split_query, distractors = 'Aerial', ('Ground',), False, False
+
+    def __init__(self, root='datasets', **kwargs):
+        _lagper_dirs(self, root)
+        val_pids = _lagper_val_pids(self.train_dir)
+        items = sorted(self.process_dir(self.train_dir, is_train=False))
+        query, rest, seen = [], [], set()
+        for x in (x for x in items if x[1] in val_pids):
+            if x[3] == self.query_view and not (self.split_query and (x[1], x[2]) in seen):
+                query.append(x)
+                seen.add((x[1], x[2]))
+            else:
+                rest.append(x)
+        gallery = [x for x in rest if x[3] in self.gallery_views]
+        if self.distractors:
+            gallery += [x for x in items if x[1] not in val_pids and x[3] in self.gallery_views]
+        ImageDataset.__init__(self, [], query, gallery, **kwargs)
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_A2G(_LAGPeRVal):
+    query_view, gallery_views = 'Aerial', ('Ground',)
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_G2A(_LAGPeRVal):
+    query_view, gallery_views = 'Ground', ('Aerial',)
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_G2AG(_LAGPeRVal):
+    query_view, gallery_views, split_query = 'Ground', ('Aerial', 'Ground'), True
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_A2G_DIS(LAGPeR_VAL_A2G):
+    distractors = True
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_G2A_DIS(LAGPeR_VAL_G2A):
+    distractors = True
+
+
+@DATASET_REGISTRY.register()
+class LAGPeR_VAL_G2AG_DIS(LAGPeR_VAL_G2AG):
+    distractors = True

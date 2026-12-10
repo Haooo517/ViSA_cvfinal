@@ -90,6 +90,8 @@ _C.MODEL.HEADS.NORM = "BN"
 _C.MODEL.HEADS.NUM_CLASSES = 0
 # Embedding dimension in head
 _C.MODEL.HEADS.EMBEDDING_DIM = 0
+# view-specific BNNeck (CBN-style, Zhuang et al. ECCV'20): ground images get their own BN, classifier stays shared
+_C.MODEL.HEADS.VIEW_BN = False
 # If use BNneck in embedding
 _C.MODEL.HEADS.WITH_BNNECK = False
 # Triplet feature using feature before(after) bnneck
@@ -136,6 +138,7 @@ _C.MODEL.LOSSES.TRI.MARGIN = 0.3
 _C.MODEL.LOSSES.TRI.NORM_FEAT = False
 _C.MODEL.LOSSES.TRI.HARD_MINING = False
 _C.MODEL.LOSSES.TRI.SCALE = 1.0
+_C.MODEL.LOSSES.TRI.CROSS_VIEW = False  # hardest positive taken only from the other view
 
 # Circle Loss options
 _C.MODEL.LOSSES.CIRCLE = CN()
@@ -335,6 +338,9 @@ _C.TEST.EVAL_PERIOD = 20
 # Number of images per batch across all machines.
 _C.TEST.IMS_PER_BATCH = 64
 _C.TEST.METRIC = "cosine"
+# how the global and local embeddings are combined at test time: concat (original) | norm_concat | global | local
+_C.TEST.FEAT_FUSION = "concat"
+_C.TEST.EVAL_FEAT = "after"  # "before": test with pre-BNNeck features (TransReID style); default keeps fastreid behaviour
 _C.TEST.ROC = CN({"ENABLED": False})
 _C.TEST.FLIP = CN({"ENABLED": False})
 
